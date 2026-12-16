@@ -14,6 +14,7 @@
   - manual_entries.jsonl 中手工入库的原话（add_entry.py 写入）
   - notes 的 anchor 按原话内容重新对回新 entries
   - vec 向量表（id 没变的不重算）
+  - pending 待定区 / recycle 回收表（整表原样搬回）
 """
 import json, glob, os, sqlite3, datetime, sys, time, argparse
 
@@ -179,8 +180,22 @@ def collect(src_dir):
     return rows, stats
 
 
+def dump_table(c0, name):
+    """把 pending / recycle 这类整表原样抄出来（表结构 + 全部行），重建后原样写回。"""
+    try:
+        sql = c0.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone()
+        if not sql or not sql[0]:
+            return None
+        cols = [r[1] for r in c0.execute("PRAGMA table_info(%s)" % name).fetchall()]
+        rows = c0.execute("SELECT * FROM %s" % name).fetchall()
+        return {"sql": sql[0], "cols": cols, "rows": rows}
+    except Exception:
+        return None
+
+
 def save_old(out):
     old_notes, old_anchor_rows, old_vec = [], {}, []
+    old_pending = old_recycle = None
     if os.path.exists(out):
         try:
             c0 = sqlite3.connect(out)
@@ -195,10 +210,13 @@ def save_old(out):
                 old_vec = c0.execute("SELECT id,model,dim,v,hash,updated_at FROM vec").fetchall()
             except Exception:
                 old_vec = []
+            old_pending = dump_table(c0, "pending")
+            old_recycle = dump_table(c0, "recycle")
             c0.close()
         except Exception:
             old_notes, old_anchor_rows, old_vec = [], {}, []
-    return old_notes, old_anchor_rows, old_vec
+            old_pending = old_recycle = None
+    return old_notes, old_anchor_rows, old_vec, old_pending, old_recycle
 
 
 def main():
@@ -210,7 +228,7 @@ def main():
     rows, stats = collect(a.src)
     OUT = a.out
     MANUAL = os.path.join(BASE, "manual_entries.jsonl")
-    old_notes, old_anchor_rows, old_vec = save_old(OUT)
+    old_notes, old_anchor_rows, old_vec, old_pending, old_recycle = save_old(OUT)
 
     if os.path.exists(OUT):
         for _ in range(40):
@@ -281,6 +299,17 @@ def main():
             "INSERT OR REPLACE INTO vec(id,model,dim,v,hash,updated_at) VALUES(?,?,?,?,?,?)", old_vec
         )
         conn.execute("DELETE FROM vec WHERE id NOT IN (SELECT id FROM entries)")
+    # pending 待定区、recycle 回收表原样搬回（重建不能把待定/回收记录冲掉）
+    for tbl, dump in (("pending", old_pending), ("recycle", old_recycle)):
+        if not dump:
+            continue
+        conn.execute(dump["sql"])
+        cols = dump["cols"]
+        if cols and dump["rows"]:
+            conn.executemany(
+                "INSERT INTO %s(%s) VALUES(%s)" % (tbl, ",".join(cols), ",".join("?" * len(cols))),
+                dump["rows"],
+            )
     conn.commit()
 
     # VACUUM INTO 临时文件再换回，兼容部分 Windows 环境
@@ -306,10 +335,19 @@ def main():
         vec_n = conn.execute("SELECT COUNT(*) FROM vec").fetchone()[0]
     except Exception:
         pass
+
+    def _count(tbl):
+        try:
+            return conn.execute("SELECT COUNT(*) FROM %s" % tbl).fetchone()[0]
+        except Exception:
+            return 0
+
+    pending_n, recycle_n = _count("pending"), _count("recycle")
     conn.close()
     out = dict(stats)
     out.update({"manual_entries": manual_n, "total_entries": n, "by_tag": by_tag,
-                "notes": len(old_notes), "vec": vec_n, "db_bytes": os.path.getsize(OUT)})
+                "notes": len(old_notes), "vec": vec_n, "pending": pending_n, "recycle": recycle_n,
+                "db_bytes": os.path.getsize(OUT)})
     print(json.dumps(out, ensure_ascii=False))
 
 
