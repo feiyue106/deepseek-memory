@@ -4,8 +4,10 @@ v1.2-alpha：命中主题时先显示该主题最新备注（现在到哪 / 下�
 同一主题的旧原话沉底，只留一行「旧原话，见主条 <topic>」，最新那条当正文。
 v1.2-alpha + 本地向量联想：关键词结果照旧排前面，后面追加「联想」段（vec 表，bge-m3，默认 top5、相似度≥0.45）。
 嵌入服务不可用/没算向量时联想段安静跳过，关键词结果照常给。--no-vec 关联想。
+v1.2 虚词过滤：为什么/怎么/是不是/那种感觉… 这类虚词先滤掉再查；只剩虚词时用上一条查过的实词兜底
+（关键词 + 向量都按上一条的实词来），上一条存在 .last_search.json。
 """
-import sqlite3, os, sys, re
+import sqlite3, os, sys, re, json
 
 sys.stdout.reconfigure(encoding="utf-8")
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -17,6 +19,83 @@ import notes as notes_mod
 VEC_MODEL = "bge-m3"  # 和 embed.py 的 MODEL 保持一致
 VEC_TOP = 5      # 联想最多几条
 VEC_MIN = 0.45   # 余弦相似度门槛（实测调的）
+
+# ---------- v1.2 虚词过滤 ----------
+STOPWORDS = [
+    "为什么", "为啥", "为何", "怎么回事", "怎么办", "怎么样", "怎么", "怎样", "咋办", "咋样", "咋",
+    "是不是", "是否", "能不能", "能否", "可不可以", "可以吗", "会不会", "有没有", "要不要",
+    "对不对", "好不好", "行不行", "那种感觉", "这种感觉", "什么感觉", "那感觉", "这感觉",
+    "什么", "啥", "如何", "请问", "问一下", "想知道", "告诉我", "那个", "这个", "那些", "这些",
+    "那种", "这种", "感觉", "好像", "一下", "一点", "一些", "到底", "究竟", "然后", "所以",
+    "但是", "就是", "其实", "还是", "或者",
+]
+STOPWORDS_SORTED = sorted(STOPWORDS, key=len, reverse=True)
+PARTICLES = "的了吗呢啊吧呀嘛哦哈嗯诶哇啦咯呗"
+PUNCT_RE = re.compile(r"[，。！？、,.!?~～…·\"'“”‘’()（）\[\]【】<>《》:：;；\-]+")
+LAST_QUERY_FILE = os.path.join(HERE, ".last_search.json")
+
+
+def clean_token(tok):
+    """把一条参数里的虚词和句尾语气词剥掉，剩下实词；返回 (实词, 剥掉的虚词列表)。"""
+    s = PUNCT_RE.sub("", (tok or "").strip().lower())
+    removed = []
+    if not s:
+        return "", []
+    for w in STOPWORDS_SORTED:
+        if w and w in s:
+            s = s.replace(w, "")
+            removed.append(w)
+    while len(s) > 1 and s[0] in PARTICLES:
+        s = s[1:]
+    while len(s) > 1 and s[-1] in PARTICLES:
+        s = s[:-1]
+    if not s or (len(s) == 1 and s in PARTICLES):
+        return "", []
+    return s, removed
+
+
+def filter_tokens(raw_tokens):
+    """返回 (kept, dropped)。一条参数里有空格就拆开分别滤。"""
+    kept, dropped = [], []
+    for raw in raw_tokens:
+        for part in re.split(r"\s+", (raw or "").strip()):
+            if not part:
+                continue
+            c, removed = clean_token(part)
+            if c:
+                if c not in kept:
+                    kept.append(c)
+                for w in removed:
+                    if w not in dropped:
+                        dropped.append(w)
+            else:
+                if part not in dropped:
+                    dropped.append(part)
+    return kept, dropped
+
+
+def load_last_query():
+    try:
+        with open(LAST_QUERY_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        if isinstance(d, dict) and d.get("tokens"):
+            return d
+    except Exception:
+        pass
+    return None
+
+
+def save_last_query(raw_tokens, kept):
+    try:
+        import datetime
+        d = {"raw": " ".join(raw_tokens), "tokens": kept,
+             "at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
+        tmp = LAST_QUERY_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(d, f, ensure_ascii=False)
+        os.replace(tmp, LAST_QUERY_FILE)
+    except Exception:
+        pass
 
 
 def vec_recall(query_text, exclude_ids=(), top_n=VEC_TOP, min_sim=VEC_MIN):
@@ -184,10 +263,25 @@ def main():
         del args[i:i + 2]
         catalog(days)
         return
-    tokens = [a for a in args if a.strip()]
-    if not tokens:
+    raw_tokens = [a for a in args if a.strip()]
+    if not raw_tokens:
         catalog(10)
         return
+    tokens, dropped = filter_tokens(raw_tokens)
+    fallback_from = None
+    if not tokens:
+        last = load_last_query()
+        if last and last.get("tokens"):
+            tokens = last["tokens"]
+            fallback_from = last.get("raw") or " ".join(tokens)
+            print(f"—— 「{' '.join(raw_tokens)}」都是虚词，用上一条查的「{fallback_from}」兜底 ——")
+        else:
+            print("—— 只有虚词，没实词可查；也没有上一条可兜底，换个具体的词 ——")
+            return
+    else:
+        if dropped:
+            print(f"—— 已忽略虚词：{'、'.join(dropped)} ——")
+        save_last_query(raw_tokens, tokens)
     res = search(tokens, limit)
     rows = [r for _, r in res]
     conn = sqlite3.connect(DB)
