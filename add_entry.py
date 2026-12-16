@@ -1,19 +1,23 @@
 # -*- coding: utf-8 -*-
-"""记忆系统 v1.2-alpha 入库入口（新原话必带主题和备注，不许裸入库）
+"""记忆系统 v1.2 入库入口（门禁 + 规则打分）
 
 用法:
   python add_entry.py --topic <主题> --note <备注> --text <原话>
                       [--tag 原话] [--key <检索key>] [--date YYYY-MM-DD]
                       [--next <下一步>] [--dont <别动>] [--aliases <别名,逗号分隔>]
-                      [--source manual]
+                      [--source manual] [--force] [--ask|--auto]
 
 规矩:
   --topic 和 --note 都必填；备注可以先写「待补」。
-  新条目写进 entries（带 topic 列），同时更新 notes 同名主题：
-    - 主题不存在 -> 新建备注，now_text=--note
-    - 主题已存在 -> 只更新「现在到哪」(now_text=--note) 并换锚到新原话；next/dont 不传就照旧
-  写进去的原话同时追加到 manual_entries.jsonl，build.py 重建 entries 时会带上它，
-  notes 也不会被冲掉。
+  规则打分（score.py，线先定死跑一周，周末复盘再调）:
+    >= 5 分 过线 -> 入库 entries，并同步 notes（新主题新建备注，老主题只更新「现在到哪」+换锚）
+    = 4 分  擦边 -> 进 pending 待定区（有保质期，不直接进 entries）
+    < 4 分  不入库（问句/玩笑/闲话不加分）；确实要记就加 --force
+  待定默认自动模式（不打扰）：只记待定，不问，到期由 pending.py sweep 回收；
+  想在拿不准时问一句「记不记？」就加 --ask（或环境变量 MEMORY_MODE=ask）。
+  --force：跳过打分直接入库。
+  写进 entries 的原话同时追加到 manual_entries.jsonl，build.py 重建时补回；
+  notes 锚点指向最新原话，build.py 重建时也保得住。
 """
 import sqlite3, os, sys, re, json, datetime
 
@@ -22,6 +26,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DB = os.path.join(HERE, "mem.sqlite")
 MANUAL = os.path.join(HERE, "manual_entries.jsonl")
 TZ = datetime.timezone(datetime.timedelta(hours=8))
+
+DEFAULT_MODE = "auto"  # 默认自动不打扰；想拿不准时问一句：--ask 或 MEMORY_MODE=ask
 
 USAGE = __doc__.strip()
 
@@ -46,6 +52,8 @@ NOTES_SCHEMA = """CREATE TABLE IF NOT EXISTS notes(
   updated_at TEXT,
   source TEXT
 )"""
+
+FLAGS = ("force", "auto", "ask")
 
 
 def now_str():
@@ -76,6 +84,10 @@ def parse_args(args):
             i += 1
         else:
             k = a[2:]
+            if k in FLAGS:
+                opts[k] = True
+                i += 1
+                continue
             if i + 1 >= len(args):
                 reject(f"--{k} 后面缺值")
             v = args[i + 1]
@@ -87,6 +99,21 @@ def parse_args(args):
     return opts
 
 
+def resolve_mode(opts=None, mode=None):
+    """返回 'ask'（自用，拿不准会问）或 'auto'（不打扰）。"""
+    opts = opts or {}
+    if mode in ("ask", "auto"):
+        return mode
+    if opts.get("ask"):
+        return "ask"
+    if opts.get("auto"):
+        return "auto"
+    env = (os.environ.get("MEMORY_MODE") or "").strip().lower()
+    if env in ("ask", "auto"):
+        return env
+    return DEFAULT_MODE
+
+
 def ensure_schema(conn):
     conn.execute(ENTRIES_SCHEMA)
     conn.execute(NOTES_SCHEMA)
@@ -96,18 +123,9 @@ def ensure_schema(conn):
     conn.execute("CREATE INDEX IF NOT EXISTS idx_entries_topic ON entries(topic)")
 
 
-def add_entry(topic, text, note, tag="原话", key=None, date=None, next_text=None,
-              dont_text=None, aliases=None, source="manual"):
-    topic = (topic or "").strip()
-    text = (text or "").strip()
-    note = (note or "").strip()
-    if not topic:
-        reject("缺少 --topic（主题）")
-    if not text:
-        reject("缺少 --text（原话正文）")
-    if not note:
-        reject("缺少 --note（备注；可以先写 待补）")
-
+def store_entry(topic, text, note, tag="原话", key=None, date=None, next_text=None,
+                dont_text=None, aliases=None, source="manual"):
+    """真正写进 entries + notes + manual_entries.jsonl（不做打分）。返回 (eid, anchor_key)。"""
     tag = (tag or "原话").strip() or "原话"
     key = (key or topic).strip() or topic
     date = (date or today_str()).strip()
@@ -161,21 +179,95 @@ def add_entry(topic, text, note, tag="原话", key=None, date=None, next_text=No
     return eid, anchor_key
 
 
+def format_score(sr):
+    parts = []
+    for x in sr.get("reasons", []):
+        extra = ("=" + x["hit"]) if x.get("hit") else ""
+        parts.append(f"{x['rule']}{extra} {x['delta']:+d}")
+    detail = " ; ".join(parts)
+    if sr.get("blocked"):
+        detail = (detail + " · " if detail else "") + sr["blocked"]
+    return detail or "—"
+
+
+def add_entry(topic, text, note, tag="原话", key=None, date=None, next_text=None,
+              dont_text=None, aliases=None, source="manual", force=False):
+    """门禁 + 打分路由。返回 dict:
+       {verdict:'入库'|'待定'|'不入库', id, anchor_key, pending_id, expires_at, score}
+    """
+    topic = (topic or "").strip()
+    text = (text or "").strip()
+    note = (note or "").strip()
+    if not topic:
+        reject("缺少 --topic（主题）")
+    if not text:
+        reject("缺少 --text（原话正文）")
+    if not note:
+        reject("缺少 --note（备注；可以先写 待补）")
+
+    import score as score_mod
+    sr = score_mod.score_text(text)
+    if force:
+        sr = dict(sr)
+        sr["verdict"] = "入库"
+        sr["blocked"] = ""
+        sr["reasons"] = list(sr.get("reasons", [])) + [{"rule": "强制入库", "delta": 0}]
+
+    if sr["verdict"] == "入库":
+        eid, anchor_key = store_entry(
+            topic, text, note, tag=tag, key=key, date=date,
+            next_text=next_text, dont_text=dont_text, aliases=aliases, source=source,
+        )
+        return {"verdict": "入库", "id": eid, "anchor_key": anchor_key, "score": sr}
+
+    if sr["verdict"] == "待定":
+        import pending as pending_mod
+        pid, expires_at = pending_mod.add_pending(
+            text=text, result=sr, topic=topic, note=note, tag=tag, key=key, date=date,
+            next_text=next_text, dont_text=dont_text, aliases=aliases, source=source,
+            conn=None,
+        )
+        return {"verdict": "待定", "pending_id": pid, "expires_at": expires_at, "score": sr}
+
+    return {"verdict": "不入库", "score": sr}
+
+
 def main():
     opts = parse_args(sys.argv[1:])
     if "topic" not in opts:
         reject("缺少 --topic（主题）")
     if "note" not in opts:
         reject("缺少 --note（备注；可以先写 待补）")
-    eid, anchor_key = add_entry(
-        topic=opts.get("topic"), text=opts.get("text"), note=opts.get("note"),
+    topic = opts.get("topic").strip()
+    text = (opts.get("text") or "").strip()
+    note = opts.get("note").strip()
+    res = add_entry(
+        topic=topic, text=text, note=note,
         tag=opts.get("tag", "原话"), key=opts.get("key"), date=opts.get("date"),
         next_text=opts.get("next"), dont_text=opts.get("dont"), aliases=opts.get("aliases"),
-        source=opts.get("source", "manual"),
+        source=opts.get("source", "manual"), force=bool(opts.get("force")),
     )
-    print(f"已入库 entries id={eid} · 主题【{opts.get('topic').strip()}】")
-    print(f"备注：{opts.get('note').strip()}")
-    print(f"最新原话：{anchor_key}")
+    mode = resolve_mode(opts)
+    sr = res["score"]
+    if res["verdict"] == "入库":
+        print(f"已入库 entries id={res['id']} · 主题【{topic}】")
+        print(f"备注：{note}")
+        print(f"最新原话：{res['anchor_key']}")
+        print(f"规则打分：{sr['score']} 分（{format_score(sr)}）")
+    elif res["verdict"] == "待定":
+        print(f"已进待定 pending id={res['pending_id']}（规则打分 {sr['score']} 分：{format_score(sr)}）"
+              f" · 保质期到 {res['expires_at']}")
+        print(f"主题【{topic}】原话：{text}")
+        if mode == "ask":
+            print(f"【拿不准】这条记不记？")
+            print(f"  记  → python pending.py admit {res['pending_id']}")
+            print(f"  不记 → python pending.py drop {res['pending_id']}")
+        else:
+            print("（自动模式：先放待定，不问了；到期没处理会自动标已丢弃进回收表）")
+    else:
+        print(f"不入库：规则打分 {sr['score']} 分（{format_score(sr)}）")
+        print(f"原话：{text}")
+        print("确实要记就加 --force 强制入库")
 
 
 if __name__ == "__main__":
