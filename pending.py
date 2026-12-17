@@ -297,7 +297,13 @@ def format_reasons(raw):
     parts = []
     for x in arr:
         extra = ("=" + x["hit"]) if x.get("hit") else ""
-        parts.append(f"{x.get('rule', '?')}{extra} {x.get('delta', 0):+d}")
+        label = x.get("label") or x.get("rule") or "?"
+        d = x.get("delta", 0)
+        try:
+            dtxt = f"{int(d):+d}" if float(d).is_integer() else f"{float(d):+g}"
+        except Exception:
+            dtxt = str(d)
+        parts.append(f"{label}{extra} {dtxt}")
     return " ; ".join(parts) if parts else "—"
 
 
