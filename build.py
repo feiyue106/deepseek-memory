@@ -14,7 +14,7 @@
   - manual_entries.jsonl 中手工入库的原话（add_entry.py 写入）
   - notes 的 anchor 按原话内容重新对回新 entries
   - vec 向量表（id 没变的不重算）
-  - pending 待定区 / recycle 回收表（整表原样搬回）
+  - pending 待定区 / recycle 回收表 / score_adjust 手动加减分表（整表原样搬回）
 """
 import json, glob, os, sqlite3, datetime, sys, time, argparse
 
@@ -196,6 +196,7 @@ def dump_table(c0, name):
 def save_old(out):
     old_notes, old_anchor_rows, old_vec = [], {}, []
     old_pending = old_recycle = None
+    old_score_adjust = []
     if os.path.exists(out):
         try:
             c0 = sqlite3.connect(out)
@@ -212,11 +213,19 @@ def save_old(out):
                 old_vec = []
             old_pending = dump_table(c0, "pending")
             old_recycle = dump_table(c0, "recycle")
+            try:
+                old_score_adjust = c0.execute(
+                    "SELECT a.entry_id,a.delta,a.note,a.updated_at,e.tag,e.key,e.date,e.text,e.source "
+                    "FROM score_adjust a JOIN entries e ON e.id=a.entry_id"
+                ).fetchall()
+            except Exception:
+                old_score_adjust = []
             c0.close()
         except Exception:
             old_notes, old_anchor_rows, old_vec = [], {}, []
             old_pending = old_recycle = None
-    return old_notes, old_anchor_rows, old_vec, old_pending, old_recycle
+            old_score_adjust = []
+    return old_notes, old_anchor_rows, old_vec, old_pending, old_recycle, old_score_adjust
 
 
 def main():
@@ -228,7 +237,7 @@ def main():
     rows, stats = collect(a.src)
     OUT = a.out
     MANUAL = os.path.join(BASE, "manual_entries.jsonl")
-    old_notes, old_anchor_rows, old_vec, old_pending, old_recycle = save_old(OUT)
+    old_notes, old_anchor_rows, old_vec, old_pending, old_recycle, old_score_adjust = save_old(OUT)
 
     if os.path.exists(OUT):
         for _ in range(40):
@@ -299,7 +308,7 @@ def main():
             "INSERT OR REPLACE INTO vec(id,model,dim,v,hash,updated_at) VALUES(?,?,?,?,?,?)", old_vec
         )
         conn.execute("DELETE FROM vec WHERE id NOT IN (SELECT id FROM entries)")
-    # pending 待定区、recycle 回收表原样搬回（重建不能把待定/回收记录冲掉）
+    # pending 待定区、recycle 回收表整表原样搬回（重建不能把待定/回收记录冲掉）
     for tbl, dump in (("pending", old_pending), ("recycle", old_recycle)):
         if not dump:
             continue
@@ -310,6 +319,18 @@ def main():
                 "INSERT INTO %s(%s) VALUES(%s)" % (tbl, ",".join(cols), ",".join("?" * len(cols))),
                 dump["rows"],
             )
+    # score_adjust 手动加减分表搬回（按原话内容把 entry_id 对回新 id）
+    if old_score_adjust:
+        conn.execute("CREATE TABLE IF NOT EXISTS score_adjust("
+                     "entry_id INTEGER PRIMARY KEY, delta REAL NOT NULL, note TEXT, updated_at TEXT)")
+        for (old_eid, delta, note, upd, tag, key, date, text, src) in old_score_adjust:
+            nr = conn.execute(
+                "SELECT id FROM entries WHERE tag=? AND key=? AND date IS ? AND text=? AND source=? ORDER BY id LIMIT 1",
+                (tag, key, date, text, src),
+            ).fetchone()
+            if nr is not None:
+                conn.execute("INSERT OR REPLACE INTO score_adjust(entry_id,delta,note,updated_at) VALUES(?,?,?,?)",
+                             (nr[0], delta, note, upd))
     conn.commit()
 
     # VACUUM INTO 临时文件再换回，兼容部分 Windows 环境
@@ -343,11 +364,12 @@ def main():
             return 0
 
     pending_n, recycle_n = _count("pending"), _count("recycle")
+    adjust_n = _count("score_adjust")
     conn.close()
     out = dict(stats)
     out.update({"manual_entries": manual_n, "total_entries": n, "by_tag": by_tag,
                 "notes": len(old_notes), "vec": vec_n, "pending": pending_n, "recycle": recycle_n,
-                "db_bytes": os.path.getsize(OUT)})
+                "score_adjust": adjust_n, "db_bytes": os.path.getsize(OUT)})
     print(json.dumps(out, ensure_ascii=False))
 
 
