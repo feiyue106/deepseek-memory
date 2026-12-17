@@ -1,18 +1,21 @@
 # -*- coding: utf-8 -*-
-"""记忆系统 v1.2 入库入口（门禁 + 规则打分）
+"""记忆系统 v1.3 入库入口（门禁 + 规则打分 + 手动修正）
 
 用法:
   python add_entry.py --topic <主题> --note <备注> --text <原话>
                       [--tag 原话] [--key <检索key>] [--date YYYY-MM-DD]
                       [--next <下一步>] [--dont <别动>] [--aliases <别名,逗号分隔>]
                       [--source manual] [--force] [--ask|--auto]
+                      [--bonus +N|-N] [--why "为什么手动调"]
 
 规矩:
   --topic 和 --note 都必填；备注可以先写「待补」。
-  规则打分（score.py，线先定死跑一周，周末复盘再调）:
-    >= 5 分 过线 -> 入库 entries，并同步 notes（新主题新建备注，老主题只更新「现在到哪」+换锚）
-    = 4 分  擦边 -> 进 pending 待定区（有保质期，不直接进 entries）
-    < 4 分  不入库（问句/玩笑/闲话不加分）；确实要记就加 --force
+  规则打分（score.py，权重和分数线在 score_config.json，可自己改）:
+    >= in_threshold（默认 5） 过线 -> 入库 entries，并同步 notes（新主题新建备注，老主题只更新「现在到哪」+换锚）
+    >= pending_threshold（默认 4） 擦边 -> 进 pending 待定区（有保质期，不直接进 entries）
+    低于待定线  不入库（问句/玩笑/闲话不加分）；确实要记就加 --force
+  --bonus：对这一次入库打分手动加分/扣分（例如规则没认出来的日常小事 --bonus +2），
+           并记进 adjust_log.jsonl；对已入库的条目用 adjust.py entry <id> <+N|-N>。
   待定默认自动模式（不打扰）：只记待定，不问，到期由 pending.py sweep 回收；
   想在拿不准时问一句「记不记？」就加 --ask（或环境变量 MEMORY_MODE=ask）。
   --force：跳过打分直接入库。
@@ -93,7 +96,8 @@ def parse_args(args):
             v = args[i + 1]
             i += 2
         k = k.strip()
-        if k not in ("topic", "note", "text", "tag", "key", "date", "next", "dont", "aliases", "source"):
+        if k not in ("topic", "note", "text", "tag", "key", "date", "next", "dont", "aliases", "source",
+                     "bonus", "why"):
             reject(f"不认识的参数: --{k}")
         opts[k] = v
     return opts
@@ -182,8 +186,14 @@ def store_entry(topic, text, note, tag="原话", key=None, date=None, next_text=
 def format_score(sr):
     parts = []
     for x in sr.get("reasons", []):
-        extra = ("=" + x["hit"]) if x.get("hit") else ""
-        parts.append(f"{x['rule']}{extra} {x['delta']:+d}")
+        extra = ("=" + x["hit"]) if x.get("hit") and x["rule"] != "手动修正" else ""
+        label = x.get("label") or x.get("rule") or "?"
+        d = x.get("delta", 0)
+        try:
+            dtxt = f"{int(d):+d}" if float(d).is_integer() else f"{float(d):+g}"
+        except Exception:
+            dtxt = str(d)
+        parts.append(f"{label}{extra} {dtxt}")
     detail = " ; ".join(parts)
     if sr.get("blocked"):
         detail = (detail + " · " if detail else "") + sr["blocked"]
@@ -191,7 +201,7 @@ def format_score(sr):
 
 
 def add_entry(topic, text, note, tag="原话", key=None, date=None, next_text=None,
-              dont_text=None, aliases=None, source="manual", force=False):
+              dont_text=None, aliases=None, source="manual", force=False, bonus=0, why=""):
     """门禁 + 打分路由。返回 dict:
        {verdict:'入库'|'待定'|'不入库', id, anchor_key, pending_id, expires_at, score}
     """
@@ -206,19 +216,47 @@ def add_entry(topic, text, note, tag="原话", key=None, date=None, next_text=No
         reject("缺少 --note（备注；可以先写 待补）")
 
     import score as score_mod
-    sr = score_mod.score_text(text)
+    cfg = score_mod.load_config()
+    sr = score_mod.score_text(text, config=cfg)
+    bonus = bonus or 0
+    if bonus:
+        if sr.get("blocked") and not force:
+            # 问句/玩笑/闲话被 0 分拦下的，手动加分不顶掉拦截；要记请用 --force
+            sr = dict(sr)
+            sr["reasons"] = list(sr.get("reasons", [])) + [
+                {"rule": "手动修正", "label": "手动修正", "delta": bonus, "hit": why or None}]
+        else:
+            total = sr["score"] + bonus
+            total = int(total) if float(total).is_integer() else round(float(total), 4)
+            if total >= cfg.get("in_threshold", 5):
+                verdict = "入库"
+            elif total >= cfg.get("pending_threshold", 4):
+                verdict = "待定"
+            else:
+                verdict = "不入库"
+            sr = dict(sr)
+            sr["score"] = total
+            sr["verdict"] = verdict
+            sr["reasons"] = list(sr.get("reasons", [])) + [
+                {"rule": "手动修正", "label": "手动修正", "delta": bonus, "hit": why or None}]
     if force:
         sr = dict(sr)
         sr["verdict"] = "入库"
         sr["blocked"] = ""
-        sr["reasons"] = list(sr.get("reasons", [])) + [{"rule": "强制入库", "delta": 0}]
+        sr["reasons"] = list(sr.get("reasons", [])) + [{"rule": "强制入库", "label": "强制入库", "delta": 0}]
 
     if sr["verdict"] == "入库":
         eid, anchor_key = store_entry(
             topic, text, note, tag=tag, key=key, date=date,
             next_text=next_text, dont_text=dont_text, aliases=aliases, source=source,
         )
-        return {"verdict": "入库", "id": eid, "anchor_key": anchor_key, "score": sr}
+        if bonus:
+            try:
+                import adjust as adjust_mod
+                adjust_mod.adjust_entry(eid, f"set:{bonus}", why=why or "add_entry --bonus")
+            except Exception as e:
+                sys.stderr.write(f"[warn] 记手动修正日志失败: {e}\n")
+        return {"verdict": "入库", "id": eid, "anchor_key": anchor_key, "score": sr, "bonus": bonus}
 
     if sr["verdict"] == "待定":
         import pending as pending_mod
@@ -227,9 +265,24 @@ def add_entry(topic, text, note, tag="原话", key=None, date=None, next_text=No
             next_text=next_text, dont_text=dont_text, aliases=aliases, source=source,
             conn=None,
         )
-        return {"verdict": "待定", "pending_id": pid, "expires_at": expires_at, "score": sr}
+        if bonus:
+            try:
+                import adjust as adjust_mod
+                adjust_mod.append_log({"scope": "new", "topic": topic, "text": text, "bonus": bonus,
+                                       "verdict": "待定", "pending_id": pid, "why": why or "",
+                                       "at": adjust_mod.now_str()})
+            except Exception:
+                pass
+        return {"verdict": "待定", "pending_id": pid, "expires_at": expires_at, "score": sr, "bonus": bonus}
 
-    return {"verdict": "不入库", "score": sr}
+    if bonus:
+        try:
+            import adjust as adjust_mod
+            adjust_mod.append_log({"scope": "new", "topic": topic, "text": text, "bonus": bonus,
+                                   "verdict": "不入库", "why": why or "", "at": adjust_mod.now_str()})
+        except Exception:
+            pass
+    return {"verdict": "不入库", "score": sr, "bonus": bonus}
 
 
 def main():
@@ -241,11 +294,20 @@ def main():
     topic = opts.get("topic").strip()
     text = (opts.get("text") or "").strip()
     note = opts.get("note").strip()
+    bonus = 0
+    if "bonus" in opts:
+        try:
+            bonus = float(opts["bonus"])
+            if bonus.is_integer():
+                bonus = int(bonus)
+        except ValueError:
+            reject(f"--bonus 要数字（例：--bonus +2 或 --bonus -1），收到: {opts['bonus']}")
     res = add_entry(
         topic=topic, text=text, note=note,
         tag=opts.get("tag", "原话"), key=opts.get("key"), date=opts.get("date"),
         next_text=opts.get("next"), dont_text=opts.get("dont"), aliases=opts.get("aliases"),
         source=opts.get("source", "manual"), force=bool(opts.get("force")),
+        bonus=bonus, why=opts.get("why", ""),
     )
     mode = resolve_mode(opts)
     sr = res["score"]
