@@ -6,6 +6,8 @@ v1.2-alpha + 本地向量联想：关键词结果照旧排前面，后面追加�
 嵌入服务不可用/没算向量时联想段安静跳过，关键词结果照常给。--no-vec 关联想。
 v1.2 虚词过滤：为什么/怎么/是不是/那种感觉… 这类虚词先滤掉再查；只剩虚词时用上一条查过的实词兜底
 （关键词 + 向量都按上一条的实词来），上一条存在 .last_search.json。
+v1.3 手动加减分：关键词排序时算上 score_adjust 表里对该条目的手动修正（adjust.py entry），
+命中行会标「手动修正 +N」。
 """
 import sqlite3, os, sys, re, json
 
@@ -152,6 +154,22 @@ def missing_flag_for_row(r, notes_by_topic):
     return ""
 
 
+def load_adjust_map():
+    """v1.3：读 score_adjust 表（entry_id -> 手动修正值）。表不存在/读失败返回 {}。"""
+    try:
+        conn = sqlite3.connect(DB)
+        rows = conn.execute("SELECT entry_id, delta FROM score_adjust").fetchall()
+        conn.close()
+        return {int(a): float(b) for a, b in rows}
+    except Exception:
+        return {}
+
+
+def fmt_adj(v):
+    v = float(v)
+    return f"{int(v):+d}" if v.is_integer() else f"{v:+g}"
+
+
 def excerpt(text, term, radius=70):
     i = text.lower().find(term.lower())
     if i < 0:
@@ -170,6 +188,7 @@ def search(tokens, limit=8):
     for t in tokens:
         params += [f"%{t}%"] * 4
     rows = conn.execute(f"SELECT * FROM entries WHERE {where}", params).fetchall()
+    adjust_map = load_adjust_map()
     scored = []
     for r in rows:
         text = r["text"] or ""
@@ -191,6 +210,7 @@ def search(tokens, limit=8):
         score += min(len(text), 1500) / 1500.0 * 0.6
         if tag in ("记忆", "画像", "约定", "主人", "事件", "技术", "想法", "摘要"):
             score += 1.2
+        score += adjust_map.get(r["id"], 0.0)  # v1.3 手动加减分
         scored.append((score, r))
     scored.sort(key=lambda x: -x[0])
     conn.close()
@@ -283,6 +303,7 @@ def main():
             print(f"—— 已忽略虚词：{'、'.join(dropped)} ——")
         save_last_query(raw_tokens, tokens)
     res = search(tokens, limit)
+    adjust_map = load_adjust_map()
     rows = [r for _, r in res]
     conn = sqlite3.connect(DB)
     conn.row_factory = sqlite3.Row
@@ -319,6 +340,7 @@ def main():
     if hit_notes:
         print()
     for score, r in res:
+        adj_txt = f"  手动修正 {fmt_adj(adjust_map[r['id']])}" if r["id"] in adjust_map else ""
         # 一条原话提到多个主题时，优先归给关键词直接点到的那个主题
         owners = [n for n in hit_notes if notes_mod.row_belongs(n, r)]
         owners.sort(key=lambda n: 0 if notes_mod.note_direct(n, tokens) else 1)
@@ -331,7 +353,7 @@ def main():
             if main is not None and main["id"] == r["id"]:
                 print(f"[{r['date'] or '—'}] ({r['tag']}) {r['key']}  ★主条·{owner['topic']}")
                 print("  " + excerpt(r["text"] or "", tokens[0]))
-                print(f"  source={r['source']} id={r['id']} score={score:.1f}")
+                print(f"  source={r['source']} id={r['id']} score={score:.1f}{adj_txt}")
                 continue
             # 没有库内锚点：最新原话在上面备注里（文字或待补充），条目都是旧原话
             hint = "原话见上方备注" if owner.get("anchor_key") else "最新原话待补充"
@@ -339,7 +361,7 @@ def main():
             continue
         print(f"[{r['date'] or '—'}] ({r['tag']}) {r['key']}{missing_flag_for_row(r, notes_by_topic)}")
         print("  " + excerpt(r["text"] or "", tokens[0]))
-        print(f"  source={r['source']} id={r['id']} score={score:.1f}")
+        print(f"  source={r['source']} id={r['id']} score={score:.1f}{adj_txt}")
 
     # ---------- v1.2-alpha 联想召回段 ----------
     if vec_hits:
