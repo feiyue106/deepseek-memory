@@ -1,0 +1,33 @@
+{
+  "_说明": "记忆库入库打分配置（v1.3）。改完保存即生效，不用改代码。分数线：>= in_threshold 入库；>= pending_threshold 进待定；其余不入库。weights 是各类内容的加分（可正可负，0 表示不额外加分）；extra_words 是在内置词表之外自己补的词，每类一个数组。默认值面向轻度聊天陪伴：喜好/约定/关系/重要日子/日常吃饭心情身体 >= 干活类，干活类默认 0。",
+  "in_threshold": 5,
+  "pending_threshold": 4,
+  "len_bonus_min": 6,
+  "weights": {
+    "date_time": 3,
+    "number": 1,
+    "commit": 4,
+    "preference": 4,
+    "relationship": 3,
+    "important_day": 5,
+    "daily_life": 5,
+    "mood_body": 5,
+    "important": 3,
+    "name": 2,
+    "work": 0,
+    "long_sentence": 1
+  },
+  "extra_words": {
+    "date_time": [],
+    "number": [],
+    "commit": [],
+    "preference": [],
+    "relationship": [],
+    "important_day": [],
+    "daily_life": [],
+    "mood_body": [],
+    "important": [],
+    "name": [],
+    "work": []
+  }
+}
