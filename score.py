@@ -13,7 +13,7 @@
 
 默认权重（面向轻度聊天陪伴；喜好/约定/关系/重要日子/日常 都 >= 干活类）:
   +4 约定/安排   +4 喜好/厌恶   +5 重要日子   +5 日常/吃饭   +5 心情/身体
-  +3 日期/时间   +3 关系/陪伴   +3 重要/指令   +2 名字/专名   +1 数字/数量
+  +3 日期/时间   +3 关系/陪伴   +3 重要/指令   +3 想法/主意   +2 名字/专名   +1 数字/数量
   +1 句子够长    +0 干活类（项目/进度/任务/代码…，默认只是 0 分项，可在配置里调）
 
 不加分（直接判「不入库」）:
@@ -48,6 +48,7 @@ DEFAULT_CONFIG = {
         "daily_life": 5,
         "mood_body": 5,
         "important": 3,
+        "idea": 3,
         "name": 2,
         "work": 0,
         "long_sentence": 1,
@@ -65,6 +66,7 @@ RULE_LABELS = {
     "daily_life": "日常/吃饭",
     "mood_body": "心情/身体",
     "important": "重要/指令",
+    "idea": "想法/主意",
     "name": "名字/专名",
     "work": "干活类",
     "long_sentence": "句子够长",
@@ -140,6 +142,11 @@ WORK_RE = re.compile(
     r"|函数|模块|插件|网站|页面|联调|排查|修复|做完|搞定|跑通|写完"
 )
 
+IDEA_RE = re.compile(
+    r"想法|主意|点子|思路|灵感|设想|构想|脑洞|想做|想要做|想弄|想搞|想给|想加|想试试|想试|想到一个|想到个"
+    r"|觉得可以|可以考虑|不如|要不要试|方案|方向|琢磨|琢磨过|新点子|idea"
+)
+
 JOKE_RE = re.compile(
     r"(哈{2,}|笑死|笑嘻|嘻嘻|嘿嘿|呵呵|2333?|hhh+|绷不住|蚌埠住|乐死|离谱|绝了|6{3,}|牛批|牛[逼比]"
     r"|狗头|doge|🤣|😂|😅|😆|乐子|整活|开玩笑|逗你|笑喷"
@@ -175,6 +182,7 @@ CATEGORY_PATTERNS = {
     "daily_life": DAILY_LIFE_RE,
     "mood_body": MOOD_BODY_RE,
     "important": IMPORTANT_RE,
+    "idea": IDEA_RE,
     "work": WORK_RE,
 }
 
@@ -327,7 +335,7 @@ def score_text(text, names=None, config=None):
 
     total = 0
     for key in ("date_time", "number", "commit", "preference", "relationship", "important_day",
-                "daily_life", "mood_body", "important", "name", "work"):
+                "daily_life", "mood_body", "important", "idea", "name", "work"):
         if key == "name":
             nm = hit_names(s, names if names is not None else load_names(), extra.get("name", []))
             if nm:
